@@ -17,6 +17,7 @@ Layout
 from __future__ import annotations
 
 import os
+import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from typing import Optional
@@ -25,7 +26,7 @@ import numpy as np
 from PIL import Image, ImageTk
 
 from .image_processor import ImageData, load_and_process
-from .gcode_generator import GCodeSettings, generate_gcode, get_toolpath_preview
+from .gcode_generator import GCodeSettings, GenerationCancelled, generate_gcode, get_toolpath_preview, _rotate_points
 
 
 class App(tk.Tk):
@@ -42,9 +43,38 @@ class App(tk.Tk):
         self._image_data: Optional[ImageData] = None
         self._gcode: Optional[str] = None
         self._photo_image: Optional[ImageTk.PhotoImage] = None
+        self._cancel_event = threading.Event()
 
         self._build_menu()
         self._build_ui()
+        self._build_status_bar()
+
+    # ------------------------------------------------------------------
+    # Status bar
+    # ------------------------------------------------------------------
+
+    def _build_status_bar(self):
+        self._status_var = tk.StringVar(value="Ready")
+        bar = ttk.Frame(self, relief=tk.SUNKEN)
+        bar.pack(side=tk.BOTTOM, fill=tk.X)
+        ttk.Label(bar, textvariable=self._status_var, anchor=tk.W).pack(
+            side=tk.LEFT, padx=6, pady=2
+        )
+        self._progress = ttk.Progressbar(bar, mode="indeterminate", length=140)
+        self._progress.pack(side=tk.RIGHT, padx=6, pady=2)
+
+    def _set_status(self, msg: str, busy: bool = False):
+        """Thread-safe status update."""
+        def _update():
+            self._status_var.set(msg)
+            if busy:
+                self._progress.start(12)
+                self.config(cursor="watch")
+            else:
+                self._progress.stop()
+                self._progress["value"] = 0
+                self.config(cursor="")
+        self.after(0, _update)
 
     # ------------------------------------------------------------------
     # UI Construction
@@ -101,43 +131,83 @@ class App(tk.Tk):
         params = ttk.LabelFrame(self, text="CNC Parameters")
         params.pack(fill=tk.X, padx=4, pady=(0, 4))
 
-        # We'll arrange parameters in a grid
         self._vars: dict[str, tk.Variable] = {}
 
-        fields = [
-            ("Work Width (mm)",    "work_width",    100.0),
-            ("Work Height (mm)",   "work_height",   100.0),
-            ("Cut Depth (mm)",     "cut_depth",     2.0),
-            ("Step Down (mm)",     "step_down",     0.5),
-            ("Tool Diameter (mm)", "tool_diameter",  3.175),
-            ("Step Over (%)",      "step_over",     40.0),
-            ("Feed Rate (mm/min)", "feed_rate",     800.0),
-            ("Plunge Rate (mm/min)", "plunge_rate", 300.0),
-            ("Spindle RPM",        "spindle_speed", 12000),
-            ("Safe Z (mm)",        "safe_z",        5.0),
-            ("Threshold (0-255)",  "threshold",     128),
+        # 11 numeric fields in 3 rows of 4 / 4 / 3
+        field_rows = [
+            [
+                ("Work Width (mm)",      "work_width",    29.0),
+                ("Work Height (mm)",     "work_height",   29.0),
+                ("Cut Depth (mm)",       "cut_depth",     0.06),
+                ("Step Down (mm)",       "step_down",     0.06),
+            ],
+            [
+                ("Tool Diameter (mm)",   "tool_diameter", 0.1),
+                ("Step Over (%)",        "step_over",     50.0),
+                ("Feed Rate (mm/min)",   "feed_rate",     200.0),
+                ("Plunge Rate (mm/min)", "plunge_rate",   300.0),
+            ],
+            [
+                ("Spindle RPM",          "spindle_speed",    12000),
+                ("Safe Z (mm)",          "safe_z",           1.5),
+                ("Threshold (0-255)",    "threshold",        128),
+                ("Rotation (\u00b0)",    "rotation_angle",   0.0),
+            ],
+            [
+                ("Tab Count",            "tab_count",        0),
+                ("Tab Width (mm)",       "tab_width",        3.0),
+                ("Tab Height (mm)",      "tab_height",       0.5),
+                ("Thin Line (px)",       "thin_line_threshold", 30.0),
+            ],
+            [
+                ("Contour Offset (mm)",  "contour_offset",   0.0),
+            ],
         ]
 
-        for col, (label, key, default) in enumerate(fields):
-            ttk.Label(params, text=label).grid(row=0, column=col, padx=4, pady=2, sticky=tk.W)
-            var = tk.DoubleVar(value=default) if isinstance(default, float) else tk.IntVar(value=default)
-            self._vars[key] = var
-            entry = ttk.Entry(params, textvariable=var, width=10)
-            entry.grid(row=1, column=col, padx=4, pady=2)
+        for row_idx, row_fields in enumerate(field_rows):
+            gr = row_idx * 2  # grid row for labels; gr+1 for entries
+            for col, (label, key, default) in enumerate(row_fields):
+                ttk.Label(params, text=label).grid(
+                    row=gr, column=col, padx=4, pady=2, sticky=tk.W)
+                var = (tk.DoubleVar(value=default)
+                       if isinstance(default, float)
+                       else tk.IntVar(value=default))
+                self._vars[key] = var
+                ttk.Entry(params, textvariable=var, width=10).grid(
+                    row=gr + 1, column=col, padx=4, pady=2)
 
-        # Check-buttons
-        cb_col = len(fields)
-        self._vars["pocket"] = tk.BooleanVar(value=True)
-        ttk.Checkbutton(params, text="Pocket Fill", variable=self._vars["pocket"]).grid(
-            row=0, column=cb_col, padx=6)
-        self._vars["invert"] = tk.BooleanVar(value=False)
-        ttk.Checkbutton(params, text="Invert Image", variable=self._vars["invert"]).grid(
-            row=1, column=cb_col, padx=6)
+        # Check-buttons in column 4 (one per grid row)
+        self._vars["pocket"] = tk.BooleanVar(value=False)
+        ttk.Checkbutton(params, text="Pocket Fill",
+                        variable=self._vars["pocket"]).grid(
+            row=0, column=4, padx=6, sticky=tk.W)
+        self._vars["pocket_spiral"] = tk.BooleanVar(value=False)
+        ttk.Checkbutton(params, text="Spiral Fill",
+                        variable=self._vars["pocket_spiral"]).grid(
+            row=1, column=4, padx=6, sticky=tk.W)
+        self._vars["invert"] = tk.BooleanVar(value=True)
+        ttk.Checkbutton(params, text="Invert Image",
+                        variable=self._vars["invert"]).grid(
+            row=2, column=4, padx=6, sticky=tk.W)
+        self._vars["outside_only"] = tk.BooleanVar(value=False)
+        ttk.Checkbutton(params, text="Outside Only",
+                        variable=self._vars["outside_only"]).grid(
+            row=3, column=4, padx=6, sticky=tk.W)
+        self._vars["thin_line_single_side"] = tk.BooleanVar(value=True)
+        ttk.Checkbutton(params, text="Single-Side Thin Lines",
+                        variable=self._vars["thin_line_single_side"]).grid(
+            row=4, column=4, padx=6, sticky=tk.W)
 
-        # Generate button
-        btn_col = cb_col + 1
-        ttk.Button(params, text="🔄  Generate G-code", command=self._generate).grid(
-            row=0, column=btn_col, rowspan=2, padx=12, pady=4, sticky=tk.NSEW)
+        # Generate + Stop buttons stacked in column 5
+        btn_frame = ttk.Frame(params)
+        btn_frame.grid(row=0, column=5, rowspan=6, padx=10, pady=4, sticky=tk.NSEW)
+        self._btn_generate = ttk.Button(
+            btn_frame, text="🔄  Generate", command=self._generate)
+        self._btn_generate.pack(fill=tk.X, pady=(0, 6))
+        self._btn_stop = ttk.Button(
+            btn_frame, text="⏹  Stop", command=self._stop_generation,
+            state=tk.DISABLED)
+        self._btn_stop.pack(fill=tk.X)
 
     # ------------------------------------------------------------------
     # Actions
@@ -195,25 +265,50 @@ class App(tk.Tk):
             messagebox.showwarning("No image", "Please open an image first.")
             return
 
-        try:
-            # Re-process in case threshold / invert changed
-            self._process_image()
-            self._draw_image_preview()
+        self._cancel_event.clear()
+        self._btn_generate.config(state=tk.DISABLED)
+        self._btn_stop.config(state=tk.NORMAL)
 
-            settings = self._build_settings()
-            self._gcode = generate_gcode(self._image_data, settings)
+        def _worker():
+            try:
+                self._set_status("Processing image…", busy=True)
+                self._process_image()
+                self.after(0, self._draw_image_preview)
 
-            # Preview
-            self._draw_toolpath(settings)
-            self._show_gcode_preview()
+                self._set_status("Generating G-code…", busy=True)
+                settings = self._build_settings()
+                self._gcode = generate_gcode(
+                    self._image_data, settings,
+                    cancel_event=self._cancel_event,
+                )
 
-            messagebox.showinfo(
-                "Done",
-                f"G-code generated: {self._gcode.count(chr(10))} lines.\n"
-                f"Use File → Save G-code to export.",
-            )
-        except Exception as exc:
-            messagebox.showerror("Error", f"G-code generation failed:\n{exc}")
+                self._set_status("Building preview…", busy=True)
+                self.after(0, lambda: self._draw_toolpath(settings))
+                self.after(0, self._show_gcode_preview)
+
+                lines = self._gcode.count("\n")
+                self._set_status(f"Done — {lines} lines of G-code", busy=False)
+                self.after(0, lambda: messagebox.showinfo(
+                    "Done",
+                    f"G-code generated: {lines} lines.\n"
+                    f"Use File → Save G-code to export.",
+                ))
+            except GenerationCancelled:
+                self._set_status("Cancelled", busy=False)
+            except Exception as exc:
+                self._set_status(f"Error: {exc}", busy=False)
+                self.after(0, lambda: messagebox.showerror(
+                    "Error", f"G-code generation failed:\n{exc}"
+                ))
+            finally:
+                self.after(0, lambda: self._btn_generate.config(state=tk.NORMAL))
+                self.after(0, lambda: self._btn_stop.config(state=tk.DISABLED))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _stop_generation(self):
+        self._cancel_event.set()
+        self._set_status("Cancelling…", busy=False)
 
     def _build_settings(self) -> GCodeSettings:
         step_over_pct = float(self._vars["step_over"].get())
@@ -229,6 +324,15 @@ class App(tk.Tk):
             spindle_speed=int(self._vars["spindle_speed"].get()),
             safe_z=float(self._vars["safe_z"].get()),
             pocket=bool(self._vars["pocket"].get()),
+            pocket_spiral=bool(self._vars["pocket_spiral"].get()),
+            outside_only=bool(self._vars["outside_only"].get()),
+            rotation_angle=float(self._vars["rotation_angle"].get()),
+            tab_count=int(self._vars["tab_count"].get()),
+            tab_width=float(self._vars["tab_width"].get()),
+            tab_height=float(self._vars["tab_height"].get()),
+            thin_line_single_side=bool(self._vars["thin_line_single_side"].get()),
+            thin_line_threshold=float(self._vars["thin_line_threshold"].get()),
+            contour_offset=float(self._vars["contour_offset"].get()),
         )
 
     def _draw_toolpath(self, settings: GCodeSettings):
@@ -237,6 +341,9 @@ class App(tk.Tk):
         self.update_idletasks()
         cw = max(self.canvas_tp.winfo_width(), 200)
         ch = max(self.canvas_tp.winfo_height(), 200)
+
+        mid_cx = cw / 2
+        mid_cy = ch / 2
 
         margin = 20
         avail_w = cw - 2 * margin
@@ -249,12 +356,19 @@ class App(tk.Tk):
         self.canvas_tp.delete("all")
 
         # Draw work-piece boundary
-        bx = margin
-        by = margin
+        bx = mid_cx - (settings.work_width * scale) / 2
+        by = mid_cy - (settings.work_height * scale) / 2
         bw = settings.work_width * scale
         bh = settings.work_height * scale
-        self.canvas_tp.create_rectangle(bx, by, bx + bw, by + bh,
-                                        outline="#ccc", width=1)
+        half_bw = bw / 2
+        half_bh = bh / 2
+
+        points = np.array([[-half_bw, -half_bh], [half_bw, -half_bh], [half_bw, half_bh], [-half_bw, half_bh]])
+        rotated_points = _rotate_points(points, -settings.rotation_angle)
+        rotated_points[:, 0] += mid_cx
+        rotated_points[:, 1] += mid_cy
+
+        self.canvas_tp.create_polygon(rotated_points.tolist(), fill="#ffffff", outline="#888", width=1)
 
         # Draw toolpaths
         for path in paths:
@@ -262,11 +376,10 @@ class App(tk.Tk):
                 continue
             coords = []
             for x, y in path:
-                cx = margin + x * scale
-                cy = margin + (settings.work_height - y) * scale  # flip Y for screen
+                cx =  x * scale + mid_cx
+                cy =  margin*2 + (settings.work_height - y) * scale - mid_cy  # flip Y for screen 
                 coords.extend([cx, cy])
             self.canvas_tp.create_line(*coords, fill="#0066cc", width=1)
-
     def _show_gcode_preview(self):
         self.gcode_text.config(state=tk.NORMAL)
         self.gcode_text.delete("1.0", tk.END)
