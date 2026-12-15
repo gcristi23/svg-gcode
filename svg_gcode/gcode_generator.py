@@ -542,12 +542,23 @@ def _is_thin_contour(
     src_height: int,
     threshold_px: float,
 ) -> bool:
-    """Return True if the narrowest bounding-box dimension of *contour* is
-    smaller than *threshold_px* in source-image pixel units."""
+    """Return True if *contour* is a thin, elongated shape (like a line) that
+    should be cut as a single centreline pass rather than a closed outline.
+
+    Requires both a narrow bounding-box dimension *and* an elongated aspect
+    ratio, so small but round/compact shapes (e.g. small circles) — whose
+    bounding box can also be under *threshold_px* — are excluded and still
+    get their full outline traced instead of being collapsed to a spine.
+    """
     pts = contour.points  # normalised [0, 1]
     w_px = (pts[:, 0].max() - pts[:, 0].min()) * src_width
     h_px = (pts[:, 1].max() - pts[:, 1].min()) * src_height
-    return min(w_px, h_px) < threshold_px
+    min_dim = min(w_px, h_px)
+    max_dim = max(w_px, h_px)
+    if min_dim >= threshold_px:
+        return False
+    aspect = max_dim / min_dim if min_dim > 1e-9 else float("inf")
+    return aspect >= 3.0
 
 
 def _thin_line_spine(pts: np.ndarray) -> np.ndarray:
@@ -619,11 +630,19 @@ def generate_gcode(
         depth = min(depth + settings.step_down, settings.cut_depth)
         passes.append(-depth)  # negative Z = into material
 
+    # "Outside Only" means: cut just the single outermost object's outline,
+    # not every top-level object's outline (e.g. skip separate inner shapes).
+    if settings.outside_only:
+        top_level = [c for c in image_data.contours if not c.is_hole]
+        contours_to_cut = [max(top_level, key=lambda c: abs(_polygon_signed_area(c.points)))] if top_level else []
+    else:
+        contours_to_cut = image_data.contours
+
     for pass_idx, z_depth in enumerate(passes):
         g.comment(f"--- Pass {pass_idx + 1} at Z={z_depth:.3f} ---")
         g.blank()
 
-        for c_idx, contour in enumerate(image_data.contours):
+        for c_idx, contour in enumerate(contours_to_cut):
             if cancel_event is not None and cancel_event.is_set():
                 raise GenerationCancelled()
             if contour.is_hole:
@@ -963,7 +982,15 @@ def get_toolpath_preview(
 
     paths: List[List[Tuple[float, float]]] = []
 
-    for contour in image_data.contours:
+    # "Outside Only" means: preview just the single outermost object's
+    # outline, not every top-level object's outline.
+    if settings.outside_only:
+        top_level = [c for c in image_data.contours if not c.is_hole]
+        contours_to_draw = [max(top_level, key=lambda c: abs(_polygon_signed_area(c.points)))] if top_level else []
+    else:
+        contours_to_draw = image_data.contours
+
+    for contour in contours_to_draw:
         if contour.is_hole:
             continue
 
